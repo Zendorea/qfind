@@ -333,6 +333,34 @@ def find_cover(path):
     return None
 
 
+KITTY_TERMS = {"kwi", "ghostty", "kitty"}
+
+
+def kitty_terminal():
+    """True when an ancestor process is a terminal that speaks the Kitty graphics protocol."""
+    pid = os.getppid()
+    for _ in range(10):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+        except OSError:
+            return False
+        comm = stat[stat.index("(") + 1:stat.rindex(")")]
+        if comm in KITTY_TERMS:
+            return True
+        pid = int(stat[stat.rindex(")") + 2:].split()[1])
+        if pid <= 1:
+            return False
+    return False
+
+
+def image_format():
+    """QFIND_IMG wins (kitty, sixels, iterm, symbols, auto); otherwise detect the terminal."""
+    f = os.environ.get("QFIND_IMG")
+    if f:
+        return f
+    return "kitty" if kitty_terminal() else "auto"
+
+
 def preview(kind, artist, album, path):
     state = json.loads(os.environ.get("QFIND_STATE", "{}"))
     con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
@@ -367,10 +395,12 @@ def preview(kind, artist, album, path):
     cols = int(os.environ.get("FZF_PREVIEW_COLUMNS", 40))
     lines = int(os.environ.get("FZF_PREVIEW_LINES", 20))
     h = max(4, min(lines - 6, cols // 2))
-    fmt = os.environ.get("QFIND_IMG", "auto")
+    fmt = image_format()
     cmd = [chafa, "-s", f"{cols}x{h}", "--animate=off"]
     if fmt != "auto":
         cmd += ["-f", fmt]
+    if fmt in ("auto", "symbols"):
+        cmd += ["--work", "9"] + (["-c", "full"] if os.environ.get("COLORTERM") in ("truecolor", "24bit") or kitty_terminal() else [])
     print()
     sys.stdout.flush()
     subprocess.run(cmd + [img])
