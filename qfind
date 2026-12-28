@@ -549,7 +549,7 @@ def kitty_placeholder(img, max_cols, max_rows):
     for r in range(rows):
         first = ph + chr(int(KITTY_DIACRITICS[r], 16)) + chr(int(KITTY_DIACRITICS[0], 16))
         lines.append(color + first + ph * (cols - 1) + "\x1b[39m")
-    return "".join(out), lines
+    return "".join(out), lines, cols
 
 
 def wrap_cells(text, width):
@@ -627,7 +627,8 @@ def preview(kind, artist, album, path):
     if kitty:
         got = kitty_placeholder(img, iw, ih)
         if got:
-            transmit, art_lines = got
+            transmit, art_lines, art_w = got
+            gap = " " * max(2, cols - tw - art_w)   # push the picture flush against the right edge
             sys.stdout.write(transmit)
             if not side:
                 print("\n".join(l.rstrip() for l in text))
@@ -637,7 +638,7 @@ def preview(kind, artist, album, path):
             for i in range(max(len(text), len(art_lines))):
                 left = text[i] if i < len(text) else " " * tw
                 right = art_lines[i] if i < len(art_lines) else ""
-                print(f"{left}  {right}")
+                print(f"{left}{gap}{right}" if right else left.rstrip())
             return
     cmd = [shutil.which("chafa"), "-s", f"{iw}x{ih}", "--animate=off"]
     if fmt not in ("auto", "kitty"):
@@ -660,10 +661,12 @@ def preview(kind, artist, album, path):
         return
     # Character art: merge it line by line to the right of the text column.
     art_lines = art.rstrip("\n").split("\n")
+    art_w = max((len(re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", l)) for l in art_lines), default=0)
+    gap = " " * max(2, cols - tw - art_w)
     for i in range(max(len(text), len(art_lines))):
         left = text[i] if i < len(text) else " " * tw
         right = art_lines[i] if i < len(art_lines) else ""
-        print(f"{left}  {right}\x1b[0m")
+        print(f"{left}{gap}{right}\x1b[0m" if right else left.rstrip())
 
 
 # ------------------------------------------------------------- player
