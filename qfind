@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""qfind - fuzzy-find music in a Qmmp library and add it to Qmmp.
+
+Reads the SQLite library database that Qmmp's Library plugin builds, shows it in
+fzf, and sends your picks to the running Qmmp with `qmmp --enqueue`.
+Standard library only; needs fzf, and optionally ffmpeg/ffprobe and chafa.
+"""
+import argparse
+import hashlib
+import json
+import os
+import random
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from collections import Counter, defaultdict
+from pathlib import Path
+
+HOME = Path.home()
+CONF = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "qfind"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "qfind"
+DB = Path(os.environ.get("QFIND_DB", HOME / ".config/qmmp/library.sqlite"))
+PLAYER = os.environ.get("QFIND_PLAYER", "qmmp")
+SELF = os.path.realpath(__file__)
+PY = sys.executable or "python3"
+
+MUSIC_EXT = {
+    "mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "aif", "aiff",
+    "wma", "ape", "wv", "mka", "mpc", "alac", "dsf", "dff", "tta", "mp2",
+}
+
+DEFAULT_GENRES = """\
+# qfind genre groups. One rule per line:  regex => Group name
+# The first rule that matches a track's genre tag wins (case-insensitive).
+# Genres that match nothing keep their own tag. Edit freely.
+reggae|\\bska\\b|dancehall                      => Reggae / Ska
+hip.?hop|\\brap\\b|trap                         => Hip-Hop
+electro|house|techno|trance|dubstep|\\bedm\\b|dance|drum.?(and|&|n).?bass|\\bdnb\\b|ambient|downtempo|breakbeat|\\bidm\\b|synthwave|\\bdub\\b|club => Electronic
+metal                                         => Metal
+punk|hardcore|emo                             => Punk / Hardcore
+r&b|\\brnb\\b|soul|funk|motown                  => R&B / Soul
+j-?pop|k-?pop|\\bpop\\b|synth.?pop            => Pop
+rock|grunge|alternative|indie|new wave        => Rock
+country|folk|bluegrass|americana              => Country / Folk
+jazz|swing|bebop                              => Jazz
+blues                                         => Blues
+classical|orchestra|opera|baroque|chamber     => Classical
+soundtrack|score|\\bost\\b|anime|video game|vgm => Soundtrack
+latin|salsa|reggaeton|bossa                   => Latin
+world|celtic|african|\\bbhangra\\b             => World
+"""
+
+DEFAULT_PRESETS = """\
+# qfind presets. One per line:  name: qfind options
+# Use with:  qfind -p name
+lossless: -f flac -f wv -f ape -f aif -f aiff -f wav
+electronic-flac: -f flac -g Electronic
+mix50: -r 50
+"""
+
+SORTS = ("artist", "album", "year", "genre", "new", "random")
+
+
+# ------------------------------------------------------------- text helpers
+
+def cw(ch):
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def fit(s, width):
+    """Truncate/pad to a display width, counting CJK as double width."""
+    s = re.sub(r"[\t\r\n]+", " ", str(s))
+    out, used = [], 0
+    for ch in s:
+        w = cw(ch)
+        if used + w > width:
+            while out and used + 1 > width:
+                used -= cw(out.pop())
+            out.append("…")
+            used += 1
+            break
+        out.append(ch)
+        used += w
+    return "".join(out) + " " * (width - used)
+
+
+def num(v):
+    m = re.match(r"\d+", str(v or ""))
+    return int(m.group()) if m else 0
+
+
+def clean(v):
+    return re.sub(r"[\t\r\n]+", " ", str(v or "")).strip()
+
+
+# ------------------------------------------------------------- config files
+
+def ensure_file(path, text):
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return path
+
+
+def load_genre_rules():
+    rules = []
+    for line in ensure_file(CONF / "genres.map", DEFAULT_GENRES).read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=>" not in line:
+            continue
+        rx, name = (x.strip() for x in line.rsplit("=>", 1))
+        try:
+            rules.append((re.compile(rx, re.I), name))
+        except re.error:
+            continue
+    return rules
+
+
+def group_genre(raw, rules):
+    raw = clean(raw)
+    if not raw:
+        return ""
+    for rx, name in rules:
+        if rx.search(raw):
+            return name
+    return raw
+
+
+def load_presets():
+    presets = {}
+    for line in ensure_file(CONF / "presets", DEFAULT_PRESETS).read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        name, args = line.split(":", 1)
+        presets[name.strip()] = shlex.split(args)
+    return presets
+
+
+# ------------------------------------------------------------- library data
+
+def load_tracks(state):
+    if not DB.exists():
+        sys.exit(f"qfind: no Qmmp library database at {DB}\n"
+                 "Enable Qmmp's Library plugin and press 'Update library' first "
+                 "(or set QFIND_DB).")
+    rules = load_genre_rules()
+    want_exts = set(state["exts"])
+    want_genre = state["genre"].lower()
+    con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+    rows = []
+    q = ("SELECT Artist, AlbumArtist, Album, Year, Genre, Track, DiscNumber, Title, "
+         "FilePath, Timestamp FROM track_library")
+    for artist, albumartist, album, year, genre, track, disc, title, path, ts in con.execute(q):
+        if not path:
+            continue
+        ext = os.path.splitext(path)[1].lstrip(".").lower()
+        if want_exts and ext not in want_exts:
+            continue
+        if not state["all"] and ext not in MUSIC_EXT:
+            continue
+        grouped = group_genre(genre, rules)
+        if want_genre and want_genre not in grouped.lower() and want_genre not in clean(genre).lower():
+            continue
+        rows.append({
+            "artist": clean(artist) or clean(albumartist) or "Unknown",
+            "album": clean(album) or "Unknown",
+            "year": num(year), "genre": grouped, "track": num(track), "disc": num(disc),
+            "title": clean(title) or os.path.basename(path), "path": path,
+            "ts": ts if isinstance(ts, (int, float)) else num(ts), "ext": ext,
+        })
+    con.close()
+    return rows
+
+
+def tracks_sorted(rows, sort):
+    low = lambda r: (r["artist"].lower(), r["album"].lower(), r["disc"], r["track"])
+    if sort == "random":
+        rows = rows[:]
+        random.shuffle(rows)
+        return rows
+    keys = {
+        "artist": low,
+        "album": lambda r: (r["album"].lower(), r["artist"].lower(), r["disc"], r["track"]),
+        "year": lambda r: (-r["year"],) + low(r),
+        "genre": lambda r: (r["genre"].lower(),) + low(r),
+        "new": lambda r: (-r["ts"],) + low(r),
+    }
+    return sorted(rows, key=keys.get(sort, low))
+
+
+def albums_of(rows):
+    groups = defaultdict(list)
+    for r in rows:
+        groups[(r["artist"], r["album"])].append(r)
+    out = []
+    for (artist, album), rs in groups.items():
+        genres = Counter(r["genre"] for r in rs if r["genre"])
+        out.append({
+            "artist": artist, "album": album, "year": max(r["year"] for r in rs),
+            "genre": genres.most_common(1)[0][0] if genres else "",
+            "count": len(rs), "ts": max(r["ts"] for r in rs), "path": "",
+            "disc": 0, "track": 0,
+        })
+    return out
+
+
+def artists_of(rows):
+    groups = defaultdict(list)
+    for r in rows:
+        groups[r["artist"]].append(r)
+    out = []
+    for artist, rs in groups.items():
+        genres = Counter(r["genre"] for r in rs if r["genre"])
+        out.append({
+            "artist": artist, "album": "", "year": max(r["year"] for r in rs),
+            "genre": genres.most_common(1)[0][0] if genres else "",
+            "albums": len({r["album"] for r in rs}), "count": len(rs),
+            "ts": max(r["ts"] for r in rs), "path": "", "disc": 0, "track": 0,
+        })
+    return out
+
+
+def make_lines(rows, mode, sort):
+    """Return fzf lines: display <TAB> kind <TAB> artist <TAB> album <TAB> path."""
+    if mode == "album":
+        items = tracks_sorted(albums_of(rows), sort)
+        fmt = lambda r: (
+            f"{fit(r['artist'], 28)} │ {fit(r['album'], 38)} │ {r['year'] or '':>4} │ "
+            f"{fit(r['genre'], 14)} │ {r['count']:>3} trk")
+        kind = "b"
+    elif mode == "artist":
+        items = tracks_sorted(artists_of(rows), sort)
+        fmt = lambda r: (
+            f"{fit(r['artist'], 40)} │ {r['albums']:>3} alb │ {fit(r['genre'], 14)} │ {r['count']:>4} trk")
+        kind = "a"
+    else:
+        items = tracks_sorted(rows, sort)
+        fmt = lambda r: (
+            f"{fit(r['artist'], 24)} │ {fit(r['album'], 30)} │ {r['year'] or '':>4} │ "
+            f"{fit(r['genre'], 12)} │ {r['track'] or '':>3} │ {r['title']}")
+        kind = "t"
+    return [f"{fmt(r)}\t{kind}\t{r['artist']}\t{r['album']}\t{r['path']}" for r in items]
+
+
+def expand(lines, rows, whole_album=False):
+    """Turn selected fzf lines into an ordered, de-duplicated list of file paths."""
+    by_album = defaultdict(list)
+    by_artist = defaultdict(list)
+    for r in rows:
+        by_album[(r["artist"], r["album"])].append(r)
+        by_artist[r["artist"]].append(r)
+    order = lambda r: (r["disc"], r["track"], r["title"].lower())
+    paths = []
+    for line in lines:
+        f = line.split("\t")
+        if len(f) < 5:
+            continue
+        kind, artist, album, path = f[1], f[2], f[3], f[4]
+        if kind == "t" and not whole_album:
+            paths.append(path)
+        elif kind in ("t", "b"):
+            paths += [r["path"] for r in sorted(by_album[(artist, album)], key=order)]
+        else:
+            rs = sorted(by_artist[artist], key=lambda r: (r["album"].lower(),) + order(r))
+            paths += [r["path"] for r in rs]
+    return list(dict.fromkeys(paths))
+
+
+# ------------------------------------------------------------- preview
+
+def audio_info(path):
+    if not shutil.which("ffprobe") or not os.path.exists(path):
+        return ""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+             "format=duration,bit_rate:stream=codec_name,sample_rate,bits_per_raw_sample,"
+             "bits_per_sample,bit_rate", "-of", "json", path],
+            capture_output=True, text=True, timeout=8).stdout
+        d = json.loads(out)
+        s = (d.get("streams") or [{}])[0]
+        fm = d.get("format", {})
+        bits = s.get("bits_per_raw_sample") or s.get("bits_per_sample")
+        br = int(s.get("bit_rate") or fm.get("bit_rate") or 0)
+        sr = int(s.get("sample_rate") or 0)
+        dur = float(fm.get("duration") or 0)
+        parts = [str(s.get("codec_name", "?")).upper()]
+        if sr:
+            parts.append(f"{sr / 1000:g} kHz")
+        if bits and str(bits) != "0":
+            parts.append(f"{bits}-bit")
+        if br:
+            parts.append(f"{br // 1000} kbps")
+        if dur:
+            parts.append(f"{int(dur // 60)}:{int(dur % 60):02d}")
+        return " · ".join(parts)
+    except Exception:
+        return ""
+
+
+def find_cover(path):
+    """Embedded art first (libraries are often one flat folder), then folder images."""
+    CACHE.mkdir(parents=True, exist_ok=True)
+    cdir = CACHE / "covers"
+    cdir.mkdir(exist_ok=True)
+    key = hashlib.sha1(path.encode()).hexdigest()
+    img, none = cdir / f"{key}.jpg", cdir / f"{key}.none"
+    if img.exists():
+        return str(img)
+    if not none.exists() and shutil.which("ffmpeg") and os.path.exists(path):
+        try:
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", path, "-an", "-map", "0:v:0",
+                            "-frames:v", "1", str(img)], capture_output=True, timeout=10)
+        except Exception:
+            pass
+        if img.exists() and img.stat().st_size > 0:
+            return str(img)
+        img.unlink(missing_ok=True)
+        none.touch()
+    d = os.path.dirname(path)
+    for name in ("cover", "folder", "front", "album", "albumart", "artwork"):
+        for ext in ("jpg", "jpeg", "png", "webp"):
+            for cand in (name, name.capitalize()):
+                p = os.path.join(d, f"{cand}.{ext}")
+                if os.path.exists(p):
+                    return p
+    return None
+
+
+def preview(kind, artist, album, path):
+    state = json.loads(os.environ.get("QFIND_STATE", "{}"))
+    con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+    if kind in ("b", "a") or not path:
+        if kind == "a":
+            row = con.execute("SELECT COUNT(*), COUNT(DISTINCT Album), MIN(FilePath) FROM track_library "
+                              "WHERE Artist=?", (artist,)).fetchone()
+            print(f"{artist}\n{row[1]} albums, {row[0]} tracks")
+        else:
+            row = con.execute("SELECT COUNT(*), 0, MIN(FilePath) FROM track_library "
+                              "WHERE Artist=? AND Album=?", (artist, album)).fetchone()
+            print(f"{artist} - {album}\n{row[0]} tracks")
+        path = row[2] or ""
+    else:
+        print(f"{artist} - {album}")
+    con.close()
+    if path:
+        info = audio_info(path)
+        if info:
+            print(info)
+        print(path)
+    if not path or state.get("cover") is False:
+        return
+    img = find_cover(path)
+    if not img:
+        print("\n(no cover art)")
+        return
+    chafa = shutil.which("chafa")
+    if not chafa:
+        print("\n(install chafa to see cover art)")
+        return
+    cols = int(os.environ.get("FZF_PREVIEW_COLUMNS", 40))
+    lines = int(os.environ.get("FZF_PREVIEW_LINES", 20))
+    h = max(4, min(lines - 6, cols // 2))
+    fmt = os.environ.get("QFIND_IMG", "auto")
+    cmd = [chafa, "-s", f"{cols}x{h}", "--animate=off"]
+    if fmt != "auto":
+        cmd += ["-f", fmt]
+    print()
+    sys.stdout.flush()
+    subprocess.run(cmd + [img])
+
+
+# ------------------------------------------------------------- player
+
+def send(paths, replace):
+    if not shutil.which(PLAYER):
+        sys.exit(f"qfind: '{PLAYER}' not found (set QFIND_PLAYER)")
+    chunks = [paths[i:i + 400] for i in range(0, len(paths), 400)]
+    for i, chunk in enumerate(chunks):
+        cmd = [PLAYER] + ([] if (replace and i == 0) else ["-e"]) + chunk
+        subprocess.run(cmd)
+    print(f"{'Replaced playlist with' if replace else 'Added'} {len(paths)} track(s) "
+          f"{'in' if replace else 'to'} Qmmp.")
+
+
+# ------------------------------------------------------------- main
+
+HELP_KEYS = ("Tab mark  Enter add  Alt-Enter replace+play  Ctrl-D whole album | "
+             "sort ^A artist ^L album ^Y year ^G genre ^N new ^R random | "
+             "view Alt-1 tracks Alt-2 albums Alt-3 artists")
+
+
+def expand_presets(argv):
+    presets = None
+    out, i = [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-p", "--preset") and i + 1 < len(argv):
+            presets = presets or load_presets()
+            name = argv[i + 1]
+            if name not in presets:
+                sys.exit(f"qfind: no preset '{name}' (see qfind --list-presets)")
+            out += presets[name]
+            i += 2
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "__emit":      # called by fzf reload
+        state = json.loads(os.environ["QFIND_STATE"])
+        mode = Path(sys.argv[2]).read_text().strip() if os.path.isfile(sys.argv[2]) else sys.argv[2]
+        print("\n".join(make_lines(load_tracks(state), mode, sys.argv[3])))
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "__preview":   # called by fzf preview
+        a = (sys.argv[2:6] + ["", "", "", ""])[:4]
+        preview(*a)
+        return
+
+    ap = argparse.ArgumentParser(
+        prog="qfind", description="Fuzzy-find tracks in your Qmmp library and add them to Qmmp.",
+        epilog="Keys inside the picker: " + HELP_KEYS)
+    ap.add_argument("query", nargs="*", help="initial search text")
+    ap.add_argument("-f", "--format", action="append", default=[], metavar="EXT",
+                    help="only this file type; repeat for several (-f flac -f m4a)")
+    ap.add_argument("-g", "--genre", default="", help="only this genre (grouped name or raw tag, substring)")
+    ap.add_argument("-m", "--mode", choices=("track", "album", "artist"), default="track",
+                    help="what to list (default: track)")
+    ap.add_argument("-a", "--albums", action="store_true", help="shortcut for --mode album")
+    ap.add_argument("-r", "--random", type=int, metavar="N",
+                    help="skip the picker: add N random matches (tracks, or albums/artists with -m)")
+    ap.add_argument("-p", "--preset", help="apply a saved option set from ~/.config/qfind/presets")
+    ap.add_argument("--all", action="store_true", help="include non-music entries (archives etc.)")
+    ap.add_argument("--print", action="store_true", dest="print_only", help="print file paths instead of sending to Qmmp")
+    ap.add_argument("--replace", action="store_true", help="replace the playlist instead of appending")
+    ap.add_argument("--no-cover", action="store_true", help="no cover art in the preview")
+    ap.add_argument("--list-genres", action="store_true", help="list grouped genres with counts and exit")
+    ap.add_argument("--list-presets", action="store_true", help="list presets and exit")
+    args = ap.parse_args(expand_presets(sys.argv[1:]))
+
+    if args.list_presets:
+        for k, v in load_presets().items():
+            print(f"{k}: {' '.join(v)}")
+        return
+    mode = "album" if args.albums else args.mode
+    state = {"exts": [e.lower().lstrip(".") for e in args.format], "genre": args.genre,
+             "all": args.all, "cover": not args.no_cover}
+    os.environ["QFIND_STATE"] = json.dumps(state)
+    rows = load_tracks(state)
+
+    if args.list_genres:
+        for g, n in Counter(r["genre"] or "(none)" for r in rows).most_common():
+            print(f"{n:6}  {g}")
+        return
+    if not rows:
+        sys.exit("qfind: nothing matches those filters")
+    query = " ".join(args.query)
+
+    if args.random:
+        lines = make_lines(rows, mode, "artist")
+        if query:
+            lines = subprocess.run(["fzf", "--filter", query, "--delimiter", "\t", "--with-nth", "1"],
+                                   input="\n".join(lines), capture_output=True, text=True).stdout.splitlines()
+        if not lines:
+            sys.exit("qfind: no matches for that query")
+        pick = random.sample(lines, min(args.random, len(lines)))
+        paths = expand(pick, rows)
+        random.shuffle(paths) if mode == "track" else None
+        if args.print_only:
+            print("\n".join(paths))
+        else:
+            send(paths, args.replace)
+        return
+
+    if not shutil.which("fzf"):
+        sys.exit("qfind: fzf is required")
+    modefile = tempfile.NamedTemporaryFile("w", prefix="qfind-mode-", delete=False)
+    modefile.write(mode)
+    modefile.close()
+    emit = lambda sort: f"{shlex.quote(PY)} {shlex.quote(SELF)} __emit {shlex.quote(modefile.name)} {sort}"
+    setmode = lambda m: (f"execute-silent(echo {m} > {shlex.quote(modefile.name)})"
+                         f"+change-prompt({m}> )+reload({emit('artist')})")
+    binds = [f"ctrl-{k}:reload({emit(s)})" for k, s in
+             (("a", "artist"), ("l", "album"), ("y", "year"), ("g", "genre"), ("n", "new"), ("r", "random"))]
+    binds += [f"alt-1:{setmode('track')}", f"alt-2:{setmode('album')}", f"alt-3:{setmode('artist')}"]
+    cmd = ["fzf", "--multi", "--delimiter", "\t", "--with-nth", "1", "--tiebreak=index",
+           "--query", query, "--prompt", f"{mode}> ", "--header", HELP_KEYS,
+           "--expect", "alt-enter,ctrl-d",
+           "--preview", f"{shlex.quote(PY)} {shlex.quote(SELF)} __preview {{2}} {{3}} {{4}} {{5}}",
+           "--preview-window", "right,42%,border-left,wrap"]
+    for b in binds:
+        cmd += ["--bind", b]
+    env = dict(os.environ, SHELL="/bin/sh")
+    try:
+        res = subprocess.run(cmd, input="\n".join(make_lines(rows, mode, "artist")),
+                             stdout=subprocess.PIPE, text=True, env=env)
+    finally:
+        os.unlink(modefile.name)
+    if res.returncode != 0:
+        return
+    out = res.stdout.split("\n")
+    key, picked = out[0], [l for l in out[1:] if l]
+    if not picked:
+        return
+    paths = expand(picked, rows, whole_album=(key == "ctrl-d"))
+    if args.print_only:
+        print("\n".join(paths))
+    else:
+        send(paths, replace=(key == "alt-enter" or args.replace))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BrokenPipeError:
+        pass
+    except KeyboardInterrupt:
+        sys.exit(130)
