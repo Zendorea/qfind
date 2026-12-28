@@ -497,54 +497,173 @@ def image_format():
     return "kitty" if kitty_terminal() else "auto"
 
 
+# Kitty "Unicode placeholder" images: the picture is drawn by the terminal wherever these
+# placeholder characters are printed, so fzf lays them out like ordinary text (no overlap,
+# no stacking, and the image can sit to the right of other text). Row/column diacritics
+# come from kitty's rowcolumn-diacritics table (first 120 entries).
+KITTY_DIACRITICS = "0305 030D 030E 0310 0312 033D 033E 033F 0346 034A 034B 034C 0350 0351 0352 0357 035B 0363 0364 0365 0366 0367 0368 0369 036A 036B 036C 036D 036E 036F 0483 0484 0485 0486 0487 0592 0593 0594 0595 0597 0598 0599 059C 059D 059E 059F 05A0 05A1 05A8 05A9 05AB 05AC 05AF 05C4 0610 0611 0612 0613 0614 0615 0616 0617 0657 0658 0659 065A 065B 065D 065E 06D6 06D7 06D8 06D9 06DA 06DB 06DC 06DF 06E0 06E1 06E2 06E4 06E7 06E8 06EB 06EC 0730 0732 0733 0735 0736 073A 073D 073F 0740 0741 0743 0745 0747 0749 074A 07EB 07EC 07ED 07EE 07EF 07F0 07F1 07F3 0816 0817 0818 0819 081B 081C 081D 081E 081F 0820 0821 0822".split()
+KITTY_IMAGE_ID = 0x51F1D
+
+
+def kitty_placeholder(img, max_cols, max_rows):
+    """Return (transmit escape, list of placeholder lines) for an image fitted into a cell box."""
+    import base64
+    png = Path(img).with_suffix(".png") if str(img).startswith(str(CACHE)) else None
+    data = None
+    if png and png.exists():
+        data = png.read_bytes()
+    if data is None:
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(img), "-frames:v", "1",
+                            "-vf", "scale='min(600,iw)':-2", "-f", "image2pipe", "-vcodec", "png", "-"],
+                           capture_output=True, timeout=10)
+        data = r.stdout
+        if not data:
+            return None
+        if png:
+            try:
+                png.write_bytes(data)
+            except OSError:
+                pass
+    w = int.from_bytes(data[16:20], "big") or 1      # PNG IHDR width/height
+    h = int.from_bytes(data[20:24], "big") or 1
+    cell = float(os.environ.get("QFIND_CELL_ASPECT", "2.1"))  # cell height / width
+    max_rows = min(max_rows, len(KITTY_DIACRITICS))
+    max_cols = min(max_cols, len(KITTY_DIACRITICS))
+    cols = max_cols
+    rows = round(cols * h / w / cell)
+    if rows > max_rows:
+        rows = max_rows
+        cols = max(1, round(rows * cell * w / h))
+    rows = max(1, rows)
+    b64 = base64.standard_b64encode(data).decode()
+    chunks = [b64[i:i + 4096] for i in range(0, len(b64), 4096)]
+    out = []
+    for i, c in enumerate(chunks):
+        more = 1 if i < len(chunks) - 1 else 0
+        head = (f"a=T,U=1,f=100,i={KITTY_IMAGE_ID},c={cols},r={rows},q=2,m={more}" if i == 0 else f"m={more}")
+        out.append(f"\x1b_G{head};{c}\x1b\\")
+        rid = KITTY_IMAGE_ID
+    color = f"\x1b[38;2;{(rid >> 16) & 255};{(rid >> 8) & 255};{rid & 255}m"
+    ph = "\U0010EEEE"
+    lines = []
+    for r in range(rows):
+        first = ph + chr(int(KITTY_DIACRITICS[r], 16)) + chr(int(KITTY_DIACRITICS[0], 16))
+        lines.append(color + first + ph * (cols - 1) + "\x1b[39m")
+    return "".join(out), lines
+
+
+def wrap_cells(text, width):
+    """Wrap text to a display width (CJK-aware), returning padded lines."""
+    out = []
+    for para in str(text).split("\n"):
+        line, used = "", 0
+        for ch in para:
+            w = cw(ch)
+            if used + w > width:
+                out.append(line)
+                line, used = "", 0
+            line += ch
+            used += w
+        out.append(line)
+    return [fit(l, width) for l in out]
+
+
 def preview(kind, artist, album, path):
+    """Info text in a column on the left, cover art on the right using the full height."""
     state = json.loads(os.environ.get("QFIND_STATE", "{}"))
-    if state.get("cover") is not False and image_format() == "kitty":
+    fmt = image_format()
+    kitty = state.get("cover") is not False and fmt == "kitty"
+    if kitty:
         # Kitty images stay on screen until deleted: clear the previous cover first.
         sys.stdout.write("\x1b_Ga=d,d=A,q=2\x1b\\")
     con = connect_db()
     art_sql = "COALESCE(NULLIF(TRIM(Artist),''), NULLIF(TRIM(AlbumArtist),''), 'Unknown')"
     alb_sql = "COALESCE(NULLIF(TRIM(Album),''), 'Unknown')"
+    info = []
     if kind in ("b", "a") or not path:
         if kind == "a":
             row = con.execute(f"SELECT COUNT(*), COUNT(DISTINCT {alb_sql}), MIN(FilePath) FROM track_library "
                               f"WHERE {art_sql}=?", (artist,)).fetchone()
-            print(f"{artist}\n{row[1]} albums, {row[0]} tracks")
+            info += [artist, f"{row[1]} albums, {row[0]} tracks"]
         else:
             row = con.execute(f"SELECT COUNT(*), 0, MIN(FilePath) FROM track_library "
                               f"WHERE {art_sql}=? AND {alb_sql}=?", (artist, album)).fetchone()
-            print(f"{artist} - {album}\n{row[0]} tracks")
+            info += [artist, album, f"{row[0]} tracks"]
         path = row[2] or ""
     else:
-        print(f"{artist} - {album}")
+        info += [artist, album]
     con.close()
     if path:
-        info = audio_info(path)
-        if info:
-            print(info)
-        print(path)
-    if not path or state.get("cover") is False:
-        return
-    img = find_cover(path)
-    if not img:
-        print("\n(no cover art)")
-        return
-    chafa = shutil.which("chafa")
-    if not chafa:
-        print("\n(install chafa to see cover art)")
-        return
+        a = audio_info(path)
+        if a:
+            info += ["", a.replace(" · ", "\n")]
+        info += ["", path]
+    img = None
+    note = None
+    if path and state.get("cover") is not False:
+        img = find_cover(path)
+        if not img:
+            note = "(no cover art)"
+        elif not shutil.which("chafa"):
+            img, note = None, "(install chafa to see cover art)"
+    if note:
+        info += ["", note]
+
     cols = int(os.environ.get("FZF_PREVIEW_COLUMNS", 40))
     lines = int(os.environ.get("FZF_PREVIEW_LINES", 20))
-    h = max(4, min(lines - 6, cols // 2))
-    fmt = image_format()
-    cmd = [chafa, "-s", f"{cols}x{h}", "--animate=off"]
-    if fmt != "auto":
+    side = img is not None and cols >= 50
+    tw = max(20, min(40, cols * 2 // 5)) if side else cols
+    text = []
+    for item in info:
+        text += wrap_cells(item, tw)
+    if not img:
+        print("\n".join(l.rstrip() for l in text))
+        return
+
+    if side:
+        iw, ih = cols - tw - 2, lines
+    else:
+        iw, ih = cols, max(4, lines - len(text) - 1)
+    if kitty:
+        got = kitty_placeholder(img, iw, ih)
+        if got:
+            transmit, art_lines = got
+            sys.stdout.write(transmit)
+            if not side:
+                print("\n".join(l.rstrip() for l in text))
+                print()
+                print("\n".join(art_lines))
+                return
+            for i in range(max(len(text), len(art_lines))):
+                left = text[i] if i < len(text) else " " * tw
+                right = art_lines[i] if i < len(art_lines) else ""
+                print(f"{left}  {right}")
+            return
+    cmd = [shutil.which("chafa"), "-s", f"{iw}x{ih}", "--animate=off"]
+    if fmt not in ("auto", "kitty"):
         cmd += ["-f", fmt]
-    if fmt in ("auto", "symbols"):
+    if fmt in ("auto", "symbols", "kitty"):
         cmd += ["--work", "9"] + (["-c", "full"] if os.environ.get("COLORTERM") in ("truecolor", "24bit") or kitty_terminal() else [])
-    print()
-    sys.stdout.flush()
-    subprocess.run(cmd + [img])
+    if fmt == "kitty":
+        cmd += ["-f", "symbols"]          # placeholder path failed: fall back to character art
+    art = subprocess.run(cmd + [img], capture_output=True).stdout.decode("utf-8", "replace")
+
+    if not side:
+        print("\n".join(l.rstrip() for l in text))
+        print()
+        sys.stdout.write(art)
+        return
+    if "\x1b_G" in art or "\x1bP" in art:
+        # Graphics image: draw it once at the top right, then the text column on its own lines.
+        sys.stdout.write(text[0] + "  " + art.rstrip("\n") + "\n")
+        print("\n".join(l.rstrip() for l in text[1:]))
+        return
+    # Character art: merge it line by line to the right of the text column.
+    art_lines = art.rstrip("\n").split("\n")
+    for i in range(max(len(text), len(art_lines))):
+        left = text[i] if i < len(text) else " " * tw
+        right = art_lines[i] if i < len(art_lines) else ""
+        print(f"{left}  {right}\x1b[0m")
 
 
 # ------------------------------------------------------------- player
@@ -687,7 +806,7 @@ def main():
            "--expect", "alt-enter,ctrl-d",
            "--preview", f"{shlex.quote(PY)} {shlex.quote(SELF)} __preview {{2}} {{3}} {{4}} {{5}}",
            # wide window: preview on the right; narrow window: preview moves below the list
-           "--preview-window", "right,42%,border-left,wrap,<100(down,40%,border-top,wrap)",
+           "--preview-window", "right,55%,border-left,<100(down,50%,border-top)",
            "--bind", "ctrl-/:toggle-preview"]
     for b in binds:
         cmd += ["--bind", b]

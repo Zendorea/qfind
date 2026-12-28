@@ -87,7 +87,7 @@ electronic-flac: -f flac -g Electronic
 mix50: -r 50
 ```
 
-Cover art needs [chafa](https://hpjansson.org/chafa/). In kwi, Ghostty and Kitty, `qfind` detects the terminal and draws real images with the Kitty graphics protocol (fzf passes them through; fzf's support for this is experimental), clearing the previous cover on every move. Other terminals use chafa's own detection, with a high-quality character-art fallback. Force a format with `QFIND_IMG=kitty`, `sixels`, `iterm` or `symbols`, or turn covers off with `--no-cover`. If covers stack up in your terminal, use `QFIND_IMG=symbols`.
+The preview shows the track info in a column on the left and the cover on the right, using the full height of the pane. In kwi, Ghostty and Kitty, `qfind` detects the terminal and draws the real image with Kitty Unicode placeholders, so fzf lays it out like text and old covers never stack. Other terminals get character art from [chafa](https://hpjansson.org/chafa/). If the picture looks squashed or stretched, set `QFIND_CELL_ASPECT` (cell height divided by width, default 2.1). Other terminals use chafa's own detection, with a high-quality character-art fallback. Force a format with `QFIND_IMG=kitty`, `sixels`, `iterm` or `symbols`, or turn covers off with `--no-cover`. If covers stack up in your terminal, use `QFIND_IMG=symbols`.
 
 ## Notes
 
