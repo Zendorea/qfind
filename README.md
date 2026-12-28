@@ -7,14 +7,14 @@ Qmmp's built-in Library window is a fixed Artist > Album > Track tree with no so
 ```
 $ qfind -f flac electro
 tracks> electro
-Artist One               │ Some Album                     │ 2008 │ Electronic   │   2 │ First Track
-Artist Two               │ Another Album                  │ 2003 │ Electronic   │   6 │ Second Track
+First Track                             │ Artist One               │ Some Album                     │ 2008 │ Electronic   │ FLAC 800k │   2
+Second Track                            │ Artist Two               │ Another Album                  │ 2003 │ Electronic   │ MP3 320k  │   6
 ...
 ```
 
 ## Features
 
-- Aligned columns (artist, album, year, genre, track, title), CJK-width aware.
+- Aligned columns (title first, then artist, album, year, genre, format, track), CJK-width aware. The preview pane hides itself in narrow windows (under 110 columns); `Ctrl-/` toggles it.
 - Three views: tracks, albums, artists. Switch with `Alt-1/2/3`; picking an album or artist adds all its tracks.
 - Re-sort on the fly: artist, album, year, genre, recently added, random.
 - Filter by file type (`-f flac -f m4a`) and genre (`-g jazz`).

@@ -336,6 +336,11 @@ def quality_label(r):
     return f"{r['ext'].upper()} {r['kbps']}k" if r["kbps"] else r["ext"].upper()
 
 
+def title_cell(r):
+    extra = r["copies"] - 1
+    return f"{r['title']}  (+{extra})" if extra > 0 else r["title"]
+
+
 def make_lines(full, view, mode, sort):
     """Return fzf lines: display <TAB> kind <TAB> artist <TAB> album <TAB> path.
 
@@ -346,7 +351,7 @@ def make_lines(full, view, mode, sort):
         rows = album_rows(full, view)
         items = tracks_sorted(albums_of(rows), sort)
         fmt = lambda r: (
-            f"{fit(r['artist'], 28)} │ {fit(r['album'], 38)} │ {r['year'] or '':>4} │ "
+            f"{fit(r['album'], 38)} │ {fit(r['artist'], 28)} │ {r['year'] or '':>4} │ "
             f"{fit(r['genre'], 14)} │ {r['count']:>3} trk")
         kind = "b"
     elif mode == "artist":
@@ -357,9 +362,9 @@ def make_lines(full, view, mode, sort):
     else:
         items = tracks_sorted(rows, sort)
         fmt = lambda r: (
+            f"{fit(title_cell(r), 38)} │ "
             f"{fit(r['artist'], 24)} │ {fit(r['album'], 30)} │ {r['year'] or '':>4} │ "
-            f"{fit(r['genre'], 12)} │ {fit(quality_label(r), 9)} │ {r['track'] or '':>3} │ {r['title']}"
-            + (f"  (+{r['copies'] - 1})" if r["copies"] > 1 else ""))
+            f"{fit(r['genre'], 12)} │ {fit(quality_label(r), 9)} │ {r['track'] or '':>3}")
         kind = "t"
     return [f"{fmt(r)}\t{kind}\t{r['artist']}\t{r['album']}\t{r['path']}" for r in items]
 
@@ -563,7 +568,7 @@ def send(paths, replace):
 
 HELP_KEYS = ("Tab mark  Enter add  Alt-Enter replace+play  Ctrl-D whole album | "
              "sort ^A artist ^L album ^Y year ^G genre ^N new ^R random | "
-             "view Alt-1 tracks Alt-2 albums Alt-3 artists")
+             "view Alt-1 tracks Alt-2 albums Alt-3 artists | Ctrl-/ preview")
 
 
 def expand_presets(argv, depth=0):
@@ -681,7 +686,8 @@ def main():
            "--query", query, "--prompt", f"{mode}> ", "--header", HELP_KEYS,
            "--expect", "alt-enter,ctrl-d",
            "--preview", f"{shlex.quote(PY)} {shlex.quote(SELF)} __preview {{2}} {{3}} {{4}} {{5}}",
-           "--preview-window", "right,42%,border-left,wrap"]
+           "--preview-window", "right,42%,border-left,wrap,<110(hidden)",   # narrow window: list only
+           "--bind", "ctrl-/:toggle-preview"]
     for b in binds:
         cmd += ["--bind", b]
     env = dict(os.environ, SHELL="/bin/sh")
