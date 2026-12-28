@@ -363,6 +363,9 @@ def image_format():
 
 def preview(kind, artist, album, path):
     state = json.loads(os.environ.get("QFIND_STATE", "{}"))
+    if state.get("cover") is not False and image_format() == "kitty":
+        # Kitty images stay on screen until deleted: clear the previous cover first.
+        sys.stdout.write("\x1b_Ga=d,d=A,q=2\x1b\\")
     con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
     if kind in ("b", "a") or not path:
         if kind == "a":
