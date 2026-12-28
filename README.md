@@ -14,7 +14,7 @@ Second Track                            │ Artist Two               │ Another
 
 ## Features
 
-- Aligned columns (title first, then artist, album, year, genre, format, track), CJK-width aware. The preview pane hides itself in narrow windows (under 110 columns); `Ctrl-/` toggles it.
+- Aligned columns (title first, then artist, album, year, genre, format, track), CJK-width aware. The preview pane sits on the right, and moves below the list when the window is narrower than 100 columns; `Ctrl-/` hides or shows it.
 - Three views: tracks, albums, artists. Switch with `Alt-1/2/3`; picking an album or artist adds all its tracks.
 - Re-sort on the fly: artist, album, year, genre, recently added, random.
 - Filter by file type (`-f flac -f m4a`) and genre (`-g jazz`).

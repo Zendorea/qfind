@@ -686,7 +686,8 @@ def main():
            "--query", query, "--prompt", f"{mode}> ", "--header", HELP_KEYS,
            "--expect", "alt-enter,ctrl-d",
            "--preview", f"{shlex.quote(PY)} {shlex.quote(SELF)} __preview {{2}} {{3}} {{4}} {{5}}",
-           "--preview-window", "right,42%,border-left,wrap,<110(hidden)",   # narrow window: list only
+           # wide window: preview on the right; narrow window: preview moves below the list
+           "--preview-window", "right,42%,border-left,wrap,<100(down,40%,border-top,wrap)",
            "--bind", "ctrl-/:toggle-preview"]
     for b in binds:
         cmd += ["--bind", b]
