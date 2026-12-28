@@ -6,6 +6,7 @@ fzf, and sends your picks to the running Qmmp with `qmmp --enqueue`.
 Standard library only; needs fzf, and optionally ffmpeg/ffprobe and chafa.
 """
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import random
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -20,6 +22,7 @@ import tempfile
 import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
+from urllib.parse import quote
 
 HOME = Path.home()
 CONF = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "qfind"
@@ -69,6 +72,8 @@ SORTS = ("artist", "album", "year", "genre", "new", "random")
 # ------------------------------------------------------------- text helpers
 
 def cw(ch):
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf", "Cc"):
+        return 0
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
 
@@ -100,29 +105,35 @@ def clean(v):
 
 # ------------------------------------------------------------- config files
 
-def ensure_file(path, text):
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
-    return path
+def read_conf(path, default):
+    """Read a config file, creating it from `default` on first run; fall back to `default`."""
+    try:
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(default)
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return default
 
 
 def load_genre_rules():
     rules = []
-    for line in ensure_file(CONF / "genres.map", DEFAULT_GENRES).read_text().splitlines():
+    for line in read_conf(CONF / "genres.map", DEFAULT_GENRES).splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=>" not in line:
             continue
         rx, name = (x.strip() for x in line.rsplit("=>", 1))
+        if not rx:
+            continue
         try:
             rules.append((re.compile(rx, re.I), name))
-        except re.error:
+        except (re.error, OverflowError, RecursionError):
             continue
     return rules
 
 
 def group_genre(raw, rules):
-    raw = clean(raw)
+    raw = clean(raw)[:200]
     if not raw:
         return ""
     for rx, name in rules:
@@ -133,16 +144,42 @@ def group_genre(raw, rules):
 
 def load_presets():
     presets = {}
-    for line in ensure_file(CONF / "presets", DEFAULT_PRESETS).read_text().splitlines():
+    for line in read_conf(CONF / "presets", DEFAULT_PRESETS).splitlines():
         line = line.strip()
         if not line or line.startswith("#") or ":" not in line:
             continue
         name, args = line.split(":", 1)
-        presets[name.strip()] = shlex.split(args)
+        try:
+            presets[name.strip()] = shlex.split(args)
+        except ValueError:
+            print(f"qfind: skipping preset '{name.strip()}' (unbalanced quote)", file=sys.stderr)
     return presets
 
 
 # ------------------------------------------------------------- library data
+
+def connect_db():
+    con = sqlite3.connect(f"file:{quote(str(DB))}?mode=ro", uri=True)
+    con.text_factory = lambda b: b.decode("utf-8", "replace")
+    return con
+
+
+def as_int(v):
+    try:
+        return int(float(v or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def tstamp(v):
+    """Qmmp stores Timestamp as an ISO string; return seconds since the epoch."""
+    if isinstance(v, (int, float)):
+        return v
+    try:
+        return datetime.datetime.fromisoformat(str(v)[:19]).timestamp()
+    except ValueError:
+        return num(v)
+
 
 def load_tracks(state):
     if not DB.exists():
@@ -152,17 +189,23 @@ def load_tracks(state):
     rules = load_genre_rules()
     want_exts = set(state["exts"])
     want_genre = state["genre"].lower()
-    con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+    con = connect_db()
     rows = []
     q = ("SELECT Artist, AlbumArtist, Album, Year, Genre, Track, DiscNumber, Title, "
          "FilePath, Timestamp, Duration, AudioInfo FROM track_library")
+    try:
+        cur = con.execute(q)
+    except sqlite3.DatabaseError as e:
+        sys.exit(f"qfind: cannot read {DB}: {e}")
     for (artist, albumartist, album, year, genre, track, disc, title, path, ts,
-         dur, ainfo) in con.execute(q):
-        if not path:
-            continue
+         dur, ainfo) in cur:
+        if not path or re.search(r"[\x00\t\r\n]", path):
+            continue                      # such paths cannot travel through fzf or argv safely
         try:
             info = json.loads(ainfo) if ainfo else {}
         except (ValueError, TypeError):
+            info = {}
+        if not isinstance(info, dict):
             info = {}
         ext = os.path.splitext(path)[1].lstrip(".").lower()
         if want_exts and ext not in want_exts:
@@ -177,8 +220,8 @@ def load_tracks(state):
             "album": clean(album) or "Unknown",
             "year": num(year), "genre": grouped, "track": num(track), "disc": num(disc),
             "title": clean(title) or os.path.basename(path), "path": path,
-            "ts": ts if isinstance(ts, (int, float)) else num(ts), "ext": ext,
-            "dur": (dur or 0) // 1000, "kbps": int(info.get("bitrate") or 0),
+            "ts": tstamp(ts), "ext": ext,
+            "dur": as_int(dur) // 1000, "kbps": as_int(info.get("bitrate")),
             "q": quality(ext, info), "copies": 1,
         })
     con.close()
@@ -191,31 +234,48 @@ LOSSLESS_EXT = {"flac", "wav", "aif", "aiff", "ape", "wv", "alac", "dsf", "dff",
 def quality(ext, info):
     """Sortable quality score: lossless first, then bit depth x sample rate, then bitrate, then size."""
     lossless = ext in LOSSLESS_EXT or str(info.get("decoder", "")).lower() in ("flac", "wavpack", "alac", "ape")
-    depth = int(info.get("bitsPerSample") or 0) * int(info.get("samplerate") or 0) if lossless else 0
-    return (1 if lossless else 0, depth, int(info.get("bitrate") or 0), int(info.get("fileSize") or 0))
+    depth = as_int(info.get("bitsPerSample")) * as_int(info.get("samplerate")) if lossless else 0
+    return (1 if lossless else 0, depth, as_int(info.get("bitrate")), as_int(info.get("fileSize")))
 
 
 def dedupe(rows):
-    """Keep only the best-quality copy of each recording (same artist, title and length)."""
-    norm = lambda s: re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
-    best = {}
+    """Keep only the best-quality copy of each recording.
+
+    Same recording = same artist and title (Unicode-normalised) with lengths within
+    2 s of a neighbouring copy. The result does not depend on input order."""
+    norm = lambda s: re.sub(r"[\W_]+", " ", unicodedata.normalize("NFKC", s).casefold()).strip()
+    groups = defaultdict(list)
     out = []
     for r in rows:
         a, t = norm(r["artist"]), norm(r["title"])
         if not t or a in ("", "unknown"):
             out.append(r)
-            continue
-        key = (a, t, round(r["dur"] / 2))
-        cur = best.get(key)
-        if cur is None:
-            best[key] = r
-            out.append(r)
         else:
-            cur["copies"] += 1
-            if r["q"] > cur["q"]:
-                r["copies"] = cur["copies"]
-                out[out.index(cur)] = r
-                best[key] = r
+            groups[(a, t)].append(r)
+    for rs in groups.values():
+        rs.sort(key=lambda r: (r["dur"], r["path"]))
+        cluster = [rs[0]]
+        for r in rs[1:] + [None]:
+            if r is not None and r["dur"] - cluster[-1]["dur"] <= 2:
+                cluster.append(r)
+                continue
+            best = dict(max(cluster, key=lambda c: (c["q"], c["path"])))
+            best["copies"] = len(cluster)
+            out.append(best)
+            cluster = [r]
+    return out
+
+
+def album_rows(full, view):
+    """Rows for album view and album expansion: whole releases, minus repeats inside one release."""
+    if view is full:
+        return full
+    groups = defaultdict(list)
+    for r in full:
+        groups[(r["artist"], r["album"])].append(r)
+    out = []
+    for g in groups.values():
+        out += dedupe(g)
     return out
 
 
@@ -283,7 +343,7 @@ def make_lines(full, view, mode, sort):
     de-duplicated `view`, which keeps the best-quality copy of each recording."""
     rows = view
     if mode == "album":
-        rows = full
+        rows = album_rows(full, view)
         items = tracks_sorted(albums_of(rows), sort)
         fmt = lambda r: (
             f"{fit(r['artist'], 28)} │ {fit(r['album'], 38)} │ {r['year'] or '':>4} │ "
@@ -308,7 +368,7 @@ def expand(lines, full, view, whole_album=False):
     """Turn selected fzf lines into an ordered, de-duplicated list of file paths."""
     by_album = defaultdict(list)
     by_artist = defaultdict(list)
-    for r in full:
+    for r in album_rows(full, view):
         by_album[(r["artist"], r["album"])].append(r)
     for r in view:
         by_artist[r["artist"]].append(r)
@@ -366,20 +426,34 @@ def find_cover(path):
     CACHE.mkdir(parents=True, exist_ok=True)
     cdir = CACHE / "covers"
     cdir.mkdir(exist_ok=True)
-    key = hashlib.sha1(path.encode()).hexdigest()
+    try:
+        st = os.stat(path)
+        stamp = f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        stamp = ""
+    key = hashlib.sha1(f"{path}|{stamp}".encode()).hexdigest()
     img, none = cdir / f"{key}.jpg", cdir / f"{key}.none"
     if img.exists():
         return str(img)
     if not none.exists() and shutil.which("ffmpeg") and os.path.exists(path):
+        tmp = cdir / f"{key}.{os.getpid()}.tmp.jpg"
         try:
-            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", path, "-an", "-map", "0:v:0",
-                            "-frames:v", "1", str(img)], capture_output=True, timeout=10)
-        except Exception:
+            r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", path, "-an",
+                                "-map", "0:v:0", "-frames:v", "1", str(tmp)],
+                               capture_output=True, timeout=10)
+            if r.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+                os.replace(tmp, img)
+                return str(img)
+            none.touch()                  # ffmpeg finished: the file has no embedded art
+        except subprocess.TimeoutExpired:
+            pass                          # try again next time
+        except OSError:
             pass
-        if img.exists() and img.stat().st_size > 0:
-            return str(img)
-        img.unlink(missing_ok=True)
-        none.touch()
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
     d = os.path.dirname(path)
     for name in ("cover", "folder", "front", "album", "albumart", "artwork"):
         for ext in ("jpg", "jpeg", "png", "webp"):
@@ -423,15 +497,17 @@ def preview(kind, artist, album, path):
     if state.get("cover") is not False and image_format() == "kitty":
         # Kitty images stay on screen until deleted: clear the previous cover first.
         sys.stdout.write("\x1b_Ga=d,d=A,q=2\x1b\\")
-    con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+    con = connect_db()
+    art_sql = "COALESCE(NULLIF(TRIM(Artist),''), NULLIF(TRIM(AlbumArtist),''), 'Unknown')"
+    alb_sql = "COALESCE(NULLIF(TRIM(Album),''), 'Unknown')"
     if kind in ("b", "a") or not path:
         if kind == "a":
-            row = con.execute("SELECT COUNT(*), COUNT(DISTINCT Album), MIN(FilePath) FROM track_library "
-                              "WHERE Artist=?", (artist,)).fetchone()
+            row = con.execute(f"SELECT COUNT(*), COUNT(DISTINCT {alb_sql}), MIN(FilePath) FROM track_library "
+                              f"WHERE {art_sql}=?", (artist,)).fetchone()
             print(f"{artist}\n{row[1]} albums, {row[0]} tracks")
         else:
-            row = con.execute("SELECT COUNT(*), 0, MIN(FilePath) FROM track_library "
-                              "WHERE Artist=? AND Album=?", (artist, album)).fetchone()
+            row = con.execute(f"SELECT COUNT(*), 0, MIN(FilePath) FROM track_library "
+                              f"WHERE {art_sql}=? AND {alb_sql}=?", (artist, album)).fetchone()
             print(f"{artist} - {album}\n{row[0]} tracks")
         path = row[2] or ""
     else:
@@ -472,9 +548,13 @@ def send(paths, replace):
     if not shutil.which(PLAYER):
         sys.exit(f"qfind: '{PLAYER}' not found (set QFIND_PLAYER)")
     chunks = [paths[i:i + 400] for i in range(0, len(paths), 400)]
+    rc = 0
     for i, chunk in enumerate(chunks):
-        cmd = [PLAYER] + ([] if (replace and i == 0) else ["-e"]) + chunk
-        subprocess.run(cmd)
+        safe = ["./" + p if p.startswith("-") else p for p in chunk]   # never look like an option
+        cmd = [PLAYER] + ([] if (replace and i == 0) else ["-e"]) + safe
+        rc = subprocess.run(cmd).returncode or rc
+    if rc:
+        sys.exit(f"qfind: {PLAYER} exited with status {rc}")
     print(f"{'Replaced playlist with' if replace else 'Added'} {len(paths)} track(s) "
           f"{'in' if replace else 'to'} Qmmp.")
 
@@ -486,18 +566,24 @@ HELP_KEYS = ("Tab mark  Enter add  Alt-Enter replace+play  Ctrl-D whole album | 
              "view Alt-1 tracks Alt-2 albums Alt-3 artists")
 
 
-def expand_presets(argv):
+def expand_presets(argv, depth=0):
     presets = None
     out, i = [], 0
     while i < len(argv):
         a = argv[i]
+        name, step = None, 1
         if a in ("-p", "--preset") and i + 1 < len(argv):
+            name, step = argv[i + 1], 2
+        elif a.startswith("--preset="):
+            name = a.split("=", 1)[1]
+        elif a.startswith("-p") and len(a) > 2 and not a.startswith("--"):
+            name = a[2:]
+        if name is not None:
             presets = presets or load_presets()
-            name = argv[i + 1]
             if name not in presets:
                 sys.exit(f"qfind: no preset '{name}' (see qfind --list-presets)")
-            out += presets[name]
-            i += 2
+            out += expand_presets(presets[name], depth + 1) if depth < 5 else presets[name]
+            i += step
             continue
         out.append(a)
         i += 1
@@ -537,7 +623,7 @@ def main():
     ap.add_argument("--no-cover", action="store_true", help="no cover art in the preview")
     ap.add_argument("--list-genres", action="store_true", help="list grouped genres with counts and exit")
     ap.add_argument("--list-presets", action="store_true", help="list presets and exit")
-    args = ap.parse_args(expand_presets(sys.argv[1:]))
+    args = ap.parse_intermixed_args(expand_presets(sys.argv[1:]))
 
     if args.list_presets:
         for k, v in load_presets().items():
@@ -557,7 +643,11 @@ def main():
         sys.exit("qfind: nothing matches those filters")
     query = " ".join(args.query)
 
-    if args.random:
+    if args.random is not None:
+        if args.random < 1:
+            sys.exit("qfind: -r needs a number of 1 or more")
+        if query and not shutil.which("fzf"):
+            sys.exit("qfind: fzf is required")
         lines = make_lines(full, rows, mode, "artist")
         if query:
             lines = subprocess.run(["fzf", "--filter", query, "--delimiter", "\t", "--with-nth", "1"],
@@ -566,7 +656,8 @@ def main():
             sys.exit("qfind: no matches for that query")
         pick = random.sample(lines, min(args.random, len(lines)))
         paths = expand(pick, full, rows)
-        random.shuffle(paths) if mode == "track" else None
+        if mode == "track":
+            random.shuffle(paths)
         if args.print_only:
             print("\n".join(paths))
         else:
@@ -575,6 +666,8 @@ def main():
 
     if not shutil.which("fzf"):
         sys.exit("qfind: fzf is required")
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda n, f: sys.exit(128 + n))
     modefile = tempfile.NamedTemporaryFile("w", prefix="qfind-mode-", delete=False)
     modefile.write(mode)
     modefile.close()
