@@ -87,7 +87,7 @@ electronic-flac: -f flac -g Electronic
 mix50: -r 50
 ```
 
-The preview shows the track info in a column on the left and the cover on the right, using the full height of the pane. In kwi, Ghostty and Kitty, `qfind` detects the terminal and draws the real image with Kitty Unicode placeholders, so fzf lays it out like text and old covers never stack. Other terminals get character art from [chafa](https://hpjansson.org/chafa/). If the picture looks squashed or stretched, set `QFIND_CELL_ASPECT` (cell height divided by width, default 2.1). Other terminals use chafa's own detection, with a high-quality character-art fallback. Force a format with `QFIND_IMG=kitty`, `sixels`, `iterm` or `symbols`, or turn covers off with `--no-cover`. If covers stack up in your terminal, use `QFIND_IMG=symbols`.
+The preview arranges itself for the pane's shape: when the pane is on the right (tall and narrow) the info is at the top left with the cover below it; when it sits below the list (wide and short) the info is on the left and the cover on the right at full height. It redraws when you resize the window. In kwi, Ghostty and Kitty, `qfind` detects the terminal and draws the real image with Kitty Unicode placeholders, so fzf lays it out like text and old covers never stack. Other terminals get character art from [chafa](https://hpjansson.org/chafa/). If the picture looks squashed or stretched, set `QFIND_CELL_ASPECT` (cell height divided by width, default 2.1). Other terminals use chafa's own detection, with a high-quality character-art fallback. Force a format with `QFIND_IMG=kitty`, `sixels`, `iterm` or `symbols`, or turn covers off with `--no-cover`. If covers stack up in your terminal, use `QFIND_IMG=symbols`.
 
 ## Notes
 

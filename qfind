@@ -609,13 +609,21 @@ def preview(kind, artist, album, path):
     if note:
         info += ["", note]
 
-    cols = int(os.environ.get("FZF_PREVIEW_COLUMNS", 40))
+    cols = int(os.environ.get("FZF_PREVIEW_COLUMNS", 40)) - 1   # 1 spare column for fzf's scrollbar
     lines = int(os.environ.get("FZF_PREVIEW_LINES", 20))
-    side = img is not None and cols >= 50
-    tw = max(20, min(40, cols * 2 // 5)) if side else cols
-    text = []
-    for item in info:
-        text += wrap_cells(item, tw)
+    cell = float(os.environ.get("QFIND_CELL_ASPECT", "2.1"))
+    wrap = lambda width: [l for item in info for l in wrap_cells(item, width)]
+    # Pick the layout that gives the cover the most room for the pane's shape:
+    #   wide, short pane (fzf puts it below the list)  -> info left, cover right
+    #   tall, narrow pane (fzf puts it on the right)    -> info on top, cover below it
+    tw = max(20, min(40, cols * 2 // 5))
+    side_text, stack_text = wrap(tw), wrap(cols)
+    side_rows = min(lines, (cols - tw - 2) / cell)            # rows a square cover can use
+    stack_rows = min(lines - len(stack_text) - 1, cols / cell)
+    side = img is not None and side_rows > stack_rows
+    text = side_text if side else stack_text
+    if not side:
+        tw = cols
     if not img:
         print("\n".join(l.rstrip() for l in text))
         return
@@ -810,7 +818,8 @@ def main():
            "--preview", f"{shlex.quote(PY)} {shlex.quote(SELF)} __preview {{2}} {{3}} {{4}} {{5}}",
            # wide window: preview on the right; narrow window: preview moves below the list
            "--preview-window", "right,55%,border-left,<100(down,50%,border-top)",
-           "--bind", "ctrl-/:toggle-preview"]
+           "--bind", "ctrl-/:toggle-preview",
+           "--bind", "resize:refresh-preview"]      # redraw the cover for the new pane size
     for b in binds:
         cmd += ["--bind", b]
     env = dict(os.environ, SHELL="/bin/sh")
