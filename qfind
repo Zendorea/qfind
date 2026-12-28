@@ -69,6 +69,40 @@ mix50: -r 50
 SORTS = ("artist", "album", "year", "genre", "new", "random")
 
 
+# ------------------------------------------------------------- styling
+
+# Colours follow the NO_COLOR convention (https://no-color.org): set NO_COLOR=1 for plain text.
+# QFIND_THEME picks the fzf colour theme: "night" (default), "winamp", or "none" for your own
+# FZF_DEFAULT_OPTS colours.
+COLOR = not os.environ.get("NO_COLOR") and os.environ.get("QFIND_THEME", "night") != "plain"
+THEMES = {
+    "night":  "fg:#a9b1d6,bg+:#292e42,fg+:#c0caf5,hl:#ff9e64,hl+:#ff9e64,info:#565f89,"
+              "prompt:#7aa2f7,pointer:#f7768e,marker:#9ece6a,spinner:#bb9af7,header:#565f89,"
+              "border:#3b4261,label:#7aa2f7,query:#c0caf5,gutter:-1,separator:#3b4261,scrollbar:#3b4261",
+    "winamp": "fg:#00e000,bg+:#1c2a1c,fg+:#e0ff60,hl:#ffd000,hl+:#ffd000,info:#4a7a4a,"
+              "prompt:#e0ff60,pointer:#ffd000,marker:#00ff90,spinner:#00e000,header:#4a7a4a,"
+              "border:#2f4f2f,label:#e0ff60,query:#e0ff60,gutter:-1,separator:#2f4f2f,scrollbar:#2f4f2f",
+}
+STY = {                                    # 24-bit ANSI foreground colours, plus bold/italic/dim
+    "title": "1;38;2;192;202;245", "artist": "38;2;125;207;255", "album": "3;38;2;169;177;214",
+    "year": "38;2;86;95;137", "genre": "38;2;187;154;247", "lossless": "38;2;158;206;106",
+    "lossy": "38;2;224;175;104", "dim": "38;2;86;95;137", "copies": "38;2;247;118;142",
+    "sep": "38;2;59;66;97", "head": "1;38;2;122;162;247",
+}
+
+
+def paint(style, text):
+    if not COLOR or not style or not text.strip():
+        return text
+    return f"\x1b[{STY.get(style, style)}m{text}\x1b[0m"
+
+
+
+
+def sep():
+    return paint("sep", " │ ")
+
+
 # ------------------------------------------------------------- text helpers
 
 def cw(ch):
@@ -336,9 +370,18 @@ def quality_label(r):
     return f"{r['ext'].upper()} {r['kbps']}k" if r["kbps"] else r["ext"].upper()
 
 
-def title_cell(r):
+def title_cell(r, width):
+    """Title fitted to `width`, with the hidden-copies marker kept visible and coloured."""
     extra = r["copies"] - 1
-    return f"{r['title']}  (+{extra})" if extra > 0 else r["title"]
+    if extra <= 0:
+        return paint("title", fit(r["title"], width))
+    mark = f" +{extra}"
+    return paint("title", fit(r["title"], width - len(mark))) + paint("copies", mark)
+
+
+def fmt_cell(r, width):
+    lab = fit(quality_label(r), width)
+    return paint("lossless" if r["q"][0] else "lossy", lab)
 
 
 def make_lines(full, view, mode, sort):
@@ -350,21 +393,23 @@ def make_lines(full, view, mode, sort):
     if mode == "album":
         rows = album_rows(full, view)
         items = tracks_sorted(albums_of(rows), sort)
-        fmt = lambda r: (
-            f"{fit(r['album'], 38)} │ {fit(r['artist'], 28)} │ {r['year'] or '':>4} │ "
-            f"{fit(r['genre'], 14)} │ {r['count']:>3} trk")
+        fmt = lambda r: sep().join([
+            paint("title", fit(r['album'], 38)), paint("artist", fit(r['artist'], 28)),
+            paint("year", f"{r['year'] or '':>4}"), paint("genre", fit(r['genre'], 14)),
+            paint("dim", f"{r['count']:>3} trk")])
         kind = "b"
     elif mode == "artist":
         items = tracks_sorted(artists_of(rows), sort)
-        fmt = lambda r: (
-            f"{fit(r['artist'], 40)} │ {r['albums']:>3} alb │ {fit(r['genre'], 14)} │ {r['count']:>4} trk")
+        fmt = lambda r: sep().join([
+            paint("artist", fit(r['artist'], 40)), paint("dim", f"{r['albums']:>3} alb"),
+            paint("genre", fit(r['genre'], 14)), paint("dim", f"{r['count']:>4} trk")])
         kind = "a"
     else:
         items = tracks_sorted(rows, sort)
-        fmt = lambda r: (
-            f"{fit(title_cell(r), 38)} │ "
-            f"{fit(r['artist'], 24)} │ {fit(r['album'], 30)} │ {r['year'] or '':>4} │ "
-            f"{fit(r['genre'], 12)} │ {fit(quality_label(r), 9)} │ {r['track'] or '':>3}")
+        fmt = lambda r: sep().join([
+            title_cell(r, 38), paint("artist", fit(r['artist'], 24)), paint("album", fit(r['album'], 30)),
+            paint("year", f"{r['year'] or '':>4}"), paint("genre", fit(r['genre'], 12)),
+            fmt_cell(r, 9), paint("dim", f"{r['track'] or '':>3}")])
         kind = "t"
     return [f"{fmt(r)}\t{kind}\t{r['artist']}\t{r['album']}\t{r['path']}" for r in items]
 
@@ -584,20 +629,23 @@ def preview(kind, artist, album, path):
         if kind == "a":
             row = con.execute(f"SELECT COUNT(*), COUNT(DISTINCT {alb_sql}), MIN(FilePath) FROM track_library "
                               f"WHERE {art_sql}=?", (artist,)).fetchone()
-            info += [artist, f"{row[1]} albums, {row[0]} tracks"]
+            info += [("head", artist), ("dim", f"{row[1]} albums, {row[0]} tracks")]
         else:
             row = con.execute(f"SELECT COUNT(*), 0, MIN(FilePath) FROM track_library "
                               f"WHERE {art_sql}=? AND {alb_sql}=?", (artist, album)).fetchone()
-            info += [artist, album, f"{row[0]} tracks"]
+            info += [("head", album), ("artist", artist), ("dim", f"{row[0]} tracks")]
         path = row[2] or ""
     else:
-        info += [artist, album]
+        info += [("artist", artist), ("album", album)]
     con.close()
     if path:
         a = audio_info(path)
         if a:
-            info += ["", a.replace(" · ", "\n")]
-        info += ["", path]
+            codec = a.split(" · ")[0]
+            style = "lossless" if codec.lower() in ("flac", "alac", "wavpack", "ape", "pcm_s16le",
+                                                    "pcm_s24le", "pcm_s16be", "pcm_s24be") else "lossy"
+            info += [("", ""), (style, a.replace(" · ", "\n"))]
+        info += [("", ""), ("dim", path)]
     img = None
     note = None
     if path and state.get("cover") is not False:
@@ -607,12 +655,12 @@ def preview(kind, artist, album, path):
         elif not shutil.which("chafa"):
             img, note = None, "(install chafa to see cover art)"
     if note:
-        info += ["", note]
+        info += [("", ""), ("dim", note)]
 
     cols = int(os.environ.get("FZF_PREVIEW_COLUMNS", 40)) - 1   # 1 spare column for fzf's scrollbar
     lines = int(os.environ.get("FZF_PREVIEW_LINES", 20))
     cell = float(os.environ.get("QFIND_CELL_ASPECT", "2.1"))
-    wrap = lambda width: [l for item in info for l in wrap_cells(item, width)]
+    wrap = lambda width: [paint(st, l) for st, item in info for l in wrap_cells(item, width)]
     # Pick the layout that gives the cover the most room for the pane's shape:
     #   wide, short pane (fzf puts it below the list)  -> info left, cover right
     #   tall, narrow pane (fzf puts it on the right)    -> info on top, cover below it
@@ -808,12 +856,16 @@ def main():
     modefile.close()
     emit = lambda sort: f"{shlex.quote(PY)} {shlex.quote(SELF)} __emit {shlex.quote(modefile.name)} {sort}"
     setmode = lambda m: (f"execute-silent(echo {m} > {shlex.quote(modefile.name)})"
-                         f"+change-prompt({m}> )+reload({emit('artist')})")
+                         f"+change-prompt(♫ {m} › )+reload({emit('artist')})")
     binds = [f"ctrl-{k}:reload({emit(s)})" for k, s in
              (("a", "artist"), ("l", "album"), ("y", "year"), ("g", "genre"), ("n", "new"), ("r", "random"))]
     binds += [f"alt-1:{setmode('track')}", f"alt-2:{setmode('album')}", f"alt-3:{setmode('artist')}"]
     cmd = ["fzf", "--multi", "--delimiter", "\t", "--with-nth", "1", "--tiebreak=index",
-           "--query", query, "--prompt", f"{mode}> ", "--header", HELP_KEYS,
+           "--query", query, "--prompt", f"♫ {mode} › ", "--header", HELP_KEYS,
+           "--ansi", "--border", "rounded", "--border-label", " qfind ", "--border-label-pos", "3",
+           "--pointer", "▶", "--marker", "♪", "--info", "inline-right",
+           "--preview-label", " preview ", "--preview-label-pos", "3",
+           "--bind", "focus:transform-preview-label:printf ' %s ' {3}",
            "--expect", "alt-enter,ctrl-d",
            "--preview", f"{shlex.quote(PY)} {shlex.quote(SELF)} __preview {{2}} {{3}} {{4}} {{5}}",
            # wide window: preview on the right; narrow window: preview moves below the list
@@ -822,6 +874,9 @@ def main():
            "--bind", "resize:refresh-preview"]      # redraw the cover for the new pane size
     for b in binds:
         cmd += ["--bind", b]
+    theme = os.environ.get("QFIND_THEME", "night")
+    if COLOR and theme in THEMES:
+        cmd += ["--color", THEMES[theme]]
     env = dict(os.environ, SHELL="/bin/sh")
     try:
         res = subprocess.run(cmd, input="\n".join(make_lines(full, rows, mode, "artist")),

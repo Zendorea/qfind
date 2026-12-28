@@ -73,6 +73,13 @@ Keys in the picker:
 
 The search box matches every visible column (artist, album, year, genre, title). The file type is not a column, so use -f for that.
 
+## Look and colours
+
+Columns are colour-coded: bold titles, artists in blue, albums in italics, genres in purple, and the format in green for lossless or amber for lossy files. A red `+N` after a title counts the hidden duplicate copies. The window has a rounded border and the preview border shows the focused album.
+
+- `QFIND_THEME=night` (default) is a dark blue theme, `QFIND_THEME=winamp` is green-on-black, and `QFIND_THEME=none` keeps your own `FZF_DEFAULT_OPTS` colours while still colouring the columns.
+- `NO_COLOR=1` (see [no-color.org](https://no-color.org)) or `QFIND_THEME=plain` turns all colours off.
+
 ## Configuration
 
 Both files are created on first run in `~/.config/qfind/`.
