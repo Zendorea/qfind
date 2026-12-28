@@ -20,6 +20,7 @@ Artist Two               │ Another Album                  │ 2003 │ Electro
 - Filter by file type (`-f flac -f m4a`) and genre (`-g jazz`).
 - Genre grouping: dozens of messy tags ("Electro House", "Electronica", "Dance/Electronic") collapse into one group through an editable regex file.
 - Hides non-music entries (zip, rar, ...) unless you pass `--all`.
+- De-duplicates by default: when the same recording (same artist, title and length) is in the library more than once, only the best-quality copy is listed, with a `(+N)` marker for the hidden copies. Lossless beats lossy, then higher bit depth and sample rate, then higher bitrate. The Format column shows what you are getting (`FLAC 818k`, `MP3 320k`). Album view still lists every track of a release so albums stay complete. Use `--all-copies` to see every copy.
 - Preview pane with codec, sample rate, bit depth, bitrate, duration and cover art (embedded art or `cover.jpg`/`folder.jpg`).
 - `-r N`: add N random matches without opening the picker, for example `qfind -f flac -g rock -r 50`.
 - Presets: saved option sets, `qfind -p lossless`.

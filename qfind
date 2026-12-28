@@ -155,10 +155,15 @@ def load_tracks(state):
     con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
     rows = []
     q = ("SELECT Artist, AlbumArtist, Album, Year, Genre, Track, DiscNumber, Title, "
-         "FilePath, Timestamp FROM track_library")
-    for artist, albumartist, album, year, genre, track, disc, title, path, ts in con.execute(q):
+         "FilePath, Timestamp, Duration, AudioInfo FROM track_library")
+    for (artist, albumartist, album, year, genre, track, disc, title, path, ts,
+         dur, ainfo) in con.execute(q):
         if not path:
             continue
+        try:
+            info = json.loads(ainfo) if ainfo else {}
+        except (ValueError, TypeError):
+            info = {}
         ext = os.path.splitext(path)[1].lstrip(".").lower()
         if want_exts and ext not in want_exts:
             continue
@@ -173,9 +178,50 @@ def load_tracks(state):
             "year": num(year), "genre": grouped, "track": num(track), "disc": num(disc),
             "title": clean(title) or os.path.basename(path), "path": path,
             "ts": ts if isinstance(ts, (int, float)) else num(ts), "ext": ext,
+            "dur": (dur or 0) // 1000, "kbps": int(info.get("bitrate") or 0),
+            "q": quality(ext, info), "copies": 1,
         })
     con.close()
     return rows
+
+
+LOSSLESS_EXT = {"flac", "wav", "aif", "aiff", "ape", "wv", "alac", "dsf", "dff", "tta"}
+
+
+def quality(ext, info):
+    """Sortable quality score: lossless first, then bit depth x sample rate, then bitrate, then size."""
+    lossless = ext in LOSSLESS_EXT or str(info.get("decoder", "")).lower() in ("flac", "wavpack", "alac", "ape")
+    depth = int(info.get("bitsPerSample") or 0) * int(info.get("samplerate") or 0) if lossless else 0
+    return (1 if lossless else 0, depth, int(info.get("bitrate") or 0), int(info.get("fileSize") or 0))
+
+
+def dedupe(rows):
+    """Keep only the best-quality copy of each recording (same artist, title and length)."""
+    norm = lambda s: re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+    best = {}
+    out = []
+    for r in rows:
+        a, t = norm(r["artist"]), norm(r["title"])
+        if not t or a in ("", "unknown"):
+            out.append(r)
+            continue
+        key = (a, t, round(r["dur"] / 2))
+        cur = best.get(key)
+        if cur is None:
+            best[key] = r
+            out.append(r)
+        else:
+            cur["copies"] += 1
+            if r["q"] > cur["q"]:
+                r["copies"] = cur["copies"]
+                out[out.index(cur)] = r
+                best[key] = r
+    return out
+
+
+def views(state):
+    full = load_tracks(state)
+    return full, (dedupe(full) if state.get("dedupe", True) else full)
 
 
 def tracks_sorted(rows, sort):
@@ -226,9 +272,18 @@ def artists_of(rows):
     return out
 
 
-def make_lines(rows, mode, sort):
-    """Return fzf lines: display <TAB> kind <TAB> artist <TAB> album <TAB> path."""
+def quality_label(r):
+    return f"{r['ext'].upper()} {r['kbps']}k" if r["kbps"] else r["ext"].upper()
+
+
+def make_lines(full, view, mode, sort):
+    """Return fzf lines: display <TAB> kind <TAB> artist <TAB> album <TAB> path.
+
+    Albums list every track of a release (`full`); tracks and artists use the
+    de-duplicated `view`, which keeps the best-quality copy of each recording."""
+    rows = view
     if mode == "album":
+        rows = full
         items = tracks_sorted(albums_of(rows), sort)
         fmt = lambda r: (
             f"{fit(r['artist'], 28)} │ {fit(r['album'], 38)} │ {r['year'] or '':>4} │ "
@@ -243,17 +298,19 @@ def make_lines(rows, mode, sort):
         items = tracks_sorted(rows, sort)
         fmt = lambda r: (
             f"{fit(r['artist'], 24)} │ {fit(r['album'], 30)} │ {r['year'] or '':>4} │ "
-            f"{fit(r['genre'], 12)} │ {r['track'] or '':>3} │ {r['title']}")
+            f"{fit(r['genre'], 12)} │ {fit(quality_label(r), 9)} │ {r['track'] or '':>3} │ {r['title']}"
+            + (f"  (+{r['copies'] - 1})" if r["copies"] > 1 else ""))
         kind = "t"
     return [f"{fmt(r)}\t{kind}\t{r['artist']}\t{r['album']}\t{r['path']}" for r in items]
 
 
-def expand(lines, rows, whole_album=False):
+def expand(lines, full, view, whole_album=False):
     """Turn selected fzf lines into an ordered, de-duplicated list of file paths."""
     by_album = defaultdict(list)
     by_artist = defaultdict(list)
-    for r in rows:
+    for r in full:
         by_album[(r["artist"], r["album"])].append(r)
+    for r in view:
         by_artist[r["artist"]].append(r)
     order = lambda r: (r["disc"], r["track"], r["title"].lower())
     paths = []
@@ -451,7 +508,8 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "__emit":      # called by fzf reload
         state = json.loads(os.environ["QFIND_STATE"])
         mode = Path(sys.argv[2]).read_text().strip() if os.path.isfile(sys.argv[2]) else sys.argv[2]
-        print("\n".join(make_lines(load_tracks(state), mode, sys.argv[3])))
+        full, view = views(state)
+        print("\n".join(make_lines(full, view, mode, sys.argv[3])))
         return
     if len(sys.argv) > 1 and sys.argv[1] == "__preview":   # called by fzf preview
         a = (sys.argv[2:6] + ["", "", "", ""])[:4]
@@ -474,6 +532,8 @@ def main():
     ap.add_argument("--all", action="store_true", help="include non-music entries (archives etc.)")
     ap.add_argument("--print", action="store_true", dest="print_only", help="print file paths instead of sending to Qmmp")
     ap.add_argument("--replace", action="store_true", help="replace the playlist instead of appending")
+    ap.add_argument("--all-copies", action="store_true",
+                    help="show every copy of a duplicated song (default: only the best-quality copy)")
     ap.add_argument("--no-cover", action="store_true", help="no cover art in the preview")
     ap.add_argument("--list-genres", action="store_true", help="list grouped genres with counts and exit")
     ap.add_argument("--list-presets", action="store_true", help="list presets and exit")
@@ -485,9 +545,9 @@ def main():
         return
     mode = "album" if args.albums else args.mode
     state = {"exts": [e.lower().lstrip(".") for e in args.format], "genre": args.genre,
-             "all": args.all, "cover": not args.no_cover}
+             "all": args.all, "cover": not args.no_cover, "dedupe": not args.all_copies}
     os.environ["QFIND_STATE"] = json.dumps(state)
-    rows = load_tracks(state)
+    full, rows = views(state)
 
     if args.list_genres:
         for g, n in Counter(r["genre"] or "(none)" for r in rows).most_common():
@@ -498,14 +558,14 @@ def main():
     query = " ".join(args.query)
 
     if args.random:
-        lines = make_lines(rows, mode, "artist")
+        lines = make_lines(full, rows, mode, "artist")
         if query:
             lines = subprocess.run(["fzf", "--filter", query, "--delimiter", "\t", "--with-nth", "1"],
                                    input="\n".join(lines), capture_output=True, text=True).stdout.splitlines()
         if not lines:
             sys.exit("qfind: no matches for that query")
         pick = random.sample(lines, min(args.random, len(lines)))
-        paths = expand(pick, rows)
+        paths = expand(pick, full, rows)
         random.shuffle(paths) if mode == "track" else None
         if args.print_only:
             print("\n".join(paths))
@@ -533,7 +593,7 @@ def main():
         cmd += ["--bind", b]
     env = dict(os.environ, SHELL="/bin/sh")
     try:
-        res = subprocess.run(cmd, input="\n".join(make_lines(rows, mode, "artist")),
+        res = subprocess.run(cmd, input="\n".join(make_lines(full, rows, mode, "artist")),
                              stdout=subprocess.PIPE, text=True, env=env)
     finally:
         os.unlink(modefile.name)
@@ -543,7 +603,7 @@ def main():
     key, picked = out[0], [l for l in out[1:] if l]
     if not picked:
         return
-    paths = expand(picked, rows, whole_album=(key == "ctrl-d"))
+    paths = expand(picked, full, rows, whole_album=(key == "ctrl-d"))
     if args.print_only:
         print("\n".join(paths))
     else:
