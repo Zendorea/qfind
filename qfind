@@ -251,6 +251,7 @@ def load_tracks(state):
             continue
         rows.append({
             "artist": clean(artist) or clean(albumartist) or "Unknown",
+            "aa": clean(albumartist) or clean(artist) or "Unknown",   # album artist: groups albums
             "album": clean(album) or "Unknown",
             "year": num(year), "genre": grouped, "track": num(track), "disc": num(disc),
             "title": clean(title) or os.path.basename(path), "path": path,
@@ -306,7 +307,7 @@ def album_rows(full, view):
         return full
     groups = defaultdict(list)
     for r in full:
-        groups[(r["artist"], r["album"])].append(r)
+        groups[(r["aa"], r["album"])].append(r)
     out = []
     for g in groups.values():
         out += dedupe(g)
@@ -337,12 +338,12 @@ def tracks_sorted(rows, sort):
 def albums_of(rows):
     groups = defaultdict(list)
     for r in rows:
-        groups[(r["artist"], r["album"])].append(r)
+        groups[(r["aa"], r["album"])].append(r)
     out = []
     for (artist, album), rs in groups.items():
         genres = Counter(r["genre"] for r in rs if r["genre"])
         out.append({
-            "artist": artist, "album": album, "year": max(r["year"] for r in rs),
+            "artist": artist, "aa": artist, "album": album, "year": max(r["year"] for r in rs),
             "genre": genres.most_common(1)[0][0] if genres else "",
             "count": len(rs), "ts": max(r["ts"] for r in rs), "path": "",
             "disc": 0, "track": 0,
@@ -411,7 +412,7 @@ def make_lines(full, view, mode, sort):
             paint("year", f"{r['year'] or '':>4}"), paint("genre", fit(r['genre'], 12)),
             fmt_cell(r, 9), paint("dim", f"{r['track'] or '':>3}")])
         kind = "t"
-    return [f"{fmt(r)}\t{kind}\t{r['artist']}\t{r['album']}\t{r['path']}" for r in items]
+    return [f"{fmt(r)}\t{kind}\t{r['artist']}\t{r['album']}\t{r['path']}\t{r.get('aa', r['artist'])}" for r in items]
 
 
 def expand(lines, full, view, whole_album=False):
@@ -419,7 +420,7 @@ def expand(lines, full, view, whole_album=False):
     by_album = defaultdict(list)
     by_artist = defaultdict(list)
     for r in album_rows(full, view):
-        by_album[(r["artist"], r["album"])].append(r)
+        by_album[(r["aa"], r["album"])].append(r)
     for r in view:
         by_artist[r["artist"]].append(r)
     order = lambda r: (r["disc"], r["track"], r["title"].lower())
@@ -429,10 +430,11 @@ def expand(lines, full, view, whole_album=False):
         if len(f) < 5:
             continue
         kind, artist, album, path = f[1], f[2], f[3], f[4]
+        aa = f[5] if len(f) > 5 else artist
         if kind == "t" and not whole_album:
             paths.append(path)
         elif kind in ("t", "b"):
-            paths += [r["path"] for r in sorted(by_album[(artist, album)], key=order)]
+            paths += [r["path"] for r in sorted(by_album[(aa, album)], key=order)]
         else:
             rs = sorted(by_artist[artist], key=lambda r: (r["album"].lower(),) + order(r))
             paths += [r["path"] for r in rs]
@@ -624,6 +626,7 @@ def preview(kind, artist, album, path):
     con = connect_db()
     art_sql = "COALESCE(NULLIF(TRIM(Artist),''), NULLIF(TRIM(AlbumArtist),''), 'Unknown')"
     alb_sql = "COALESCE(NULLIF(TRIM(Album),''), 'Unknown')"
+    aa_sql = "COALESCE(NULLIF(TRIM(AlbumArtist),''), NULLIF(TRIM(Artist),''), 'Unknown')"   # album rows
     info = []
     if kind in ("b", "a") or not path:
         if kind == "a":
@@ -632,7 +635,7 @@ def preview(kind, artist, album, path):
             info += [("head", artist), ("dim", f"{row[1]} albums, {row[0]} tracks")]
         else:
             row = con.execute(f"SELECT COUNT(*), 0, MIN(FilePath) FROM track_library "
-                              f"WHERE {art_sql}=? AND {alb_sql}=?", (artist, album)).fetchone()
+                              f"WHERE {aa_sql}=? AND {alb_sql}=?", (artist, album)).fetchone()
             info += [("head", album), ("artist", artist), ("dim", f"{row[0]} tracks")]
         path = row[2] or ""
     else:
